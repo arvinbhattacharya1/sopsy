@@ -38,7 +38,6 @@ def build_config(
                 config[k].insert(0, *config_dict[k])
             else:
                 config[k] = config_dict[k]
-    logger.debug("config: %s", config)
     return config
 
 
@@ -76,13 +75,13 @@ def get_dict(data: bytes | str) -> dict[str, Any]:
     if data.startswith("{"):
         try:
             out = json.loads(data)
-        except json.JSONDecodeError as json_err:
-            raise SopsyUnparsableOutpoutTypeError from json_err
+        except json.JSONDecodeError:
+            raise SopsyUnparsableOutpoutTypeError from None
     else:
         try:
             out = yaml.safe_load(data)
-        except yaml.YAMLError as yaml_err:
-            raise SopsyUnparsableOutpoutTypeError from yaml_err
+        except yaml.YAMLError:
+            raise SopsyUnparsableOutpoutTypeError from None
 
     return out
 
@@ -92,9 +91,7 @@ def run_cmd(
 ) -> str | bytes | dict[str, Any] | None:
     """Run the given SOPS command."""
     try:
-        logger.debug("run_cmd: %s", cmd)
-        logger.debug("to_dict: %s", to_dict)
-        logger.debug("input_data: %s", input_data)
+        logger.debug("Executing SOPS")
         proc = subprocess.run(  # noqa: S603
             cmd,
             input=input_data,
@@ -103,10 +100,8 @@ def run_cmd(
             check=True,
         )
     except subprocess.CalledProcessError as proc_err:
-        msg = proc_err.stderr
-        if isinstance(msg, bytes):
-            msg = msg.decode()
-        raise SopsyCommandFailedError(msg) from proc_err
+        msg = f"SOPS failed with exit status {proc_err.returncode}"
+        raise SopsyCommandFailedError(msg) from None
     if {"-i", "--in-place", "--output"}.intersection(cmd):
         return None
     if to_dict:

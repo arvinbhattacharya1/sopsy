@@ -52,6 +52,9 @@ update_changelog_on_bump = true
 [tool.hatch.metadata]
 allow-direct-references = true
 
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "README.md", "LICENSE", "pyproject.toml"]
+
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = ["COM812"]
@@ -68,3 +71,9 @@ convention = "pep257"
 
 [tool.ruff.lint.pylint]
 max-args = 15
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-decorators = ["contextlib.contextmanager"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import collections.abc
 import shutil
 import tempfile
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ import yaml
 from sopsy.errors import SopsyCommandNotFoundError
 from sopsy.errors import SopsyError
 from sopsy.utils import build_config
+from sopsy.utils import find_sops_config
 from sopsy.utils import run_cmd
 
 
@@ -64,7 +67,7 @@ class Sops:
         input_source: Wether input data come from a file or stdin.
     """
 
-    def __init__(  # noqa: C901
+    def __init__(
         self,
         file: str | Path | bytes,
         *,
@@ -72,6 +75,7 @@ class Sops:
         config: str | Path | None = None,
         config_dict: dict[str, Any] | None = None,
         extract: str | None = None,
+        filename_override: str | None = None,
         in_place: bool = False,
         input_type: str | SopsyInOutType | None = None,
         output: str | Path | None = None,
@@ -94,6 +98,7 @@ class Sops:
             config: Path to a custom SOPS config file.
             config_dict: Allow to pass SOPS config as a python dict.
             extract: Extract a specific key or branch from the input document.
+            filename_override: Logical filename used for configuration rules.
             in_place: Write output back to the same file instead of stdout.
             input_type: If not set, sops will use the file's extension to determine
                 the type.
@@ -108,6 +113,7 @@ class Sops:
         self.bin: Path = Path(binary_path) if binary_path else Path("sops")
         self.file: str | Path | bytes = file
         self.global_args: list[str] = []
+        self.filename_override = filename_override
         self.input_source: SopsyInputSource = input_source
         if extract:
             self.global_args.extend(["--extract", extract])
@@ -123,13 +129,14 @@ class Sops:
 
         if isinstance(config, str):
             config = Path(config)
-        if config_dict is None:
-            config_dict = {}
-        config_dict = build_config(config_path=config, config_dict=config_dict)
-        with tempfile.NamedTemporaryFile(mode="w", delete=False) as fp:
-            yaml.dump(config_dict, fp)
-            config_tmp = fp.name
-        self.config: list[str] = ["--config", config_tmp]
+        self._configuration_path = (
+            find_sops_config(config or Path(".sops.yaml")) if not config_dict else None
+        )
+        self._configuration = (
+            build_config(config_path=config, config_dict=config_dict)
+            if self._configuration_path is None
+            else {}
+        )
 
         if input_source == SopsyInputSource.STDIN and not input_type:
             msg = "When using stdin source, input MUST be specified"
@@ -146,6 +153,17 @@ class Sops:
             )
             raise SopsyCommandNotFoundError(msg)
 
+    @contextmanager
+    def _configuration_file(self) -> collections.abc.Generator[Path]:
+        """Own a private configuration file for one SOPS invocation."""
+        if self._configuration_path is not None:
+            yield self._configuration_path
+            return
+        with tempfile.TemporaryDirectory(prefix="sopsy-") as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(yaml.safe_dump(self._configuration), encoding="utf-8")
+            yield path
+
     def decrypt(self, *, to_dict: bool = True) -> str | bytes | dict[str, Any] | None:
         """Decrypt SOPS file.
 
@@ -161,15 +179,21 @@ class Sops:
         Returns:
             The output of the sops command.
         """
-        cmd = [str(self.bin), *self.config, "decrypt", *self.global_args]
-        if self.input_source == SopsyInputSource.STDIN:
-            cmd.extend(["--filename-override", f"dummy.{self.input_type}"])
-            input_data = self.file
-            assert not isinstance(input_data, Path)  # noqa: S101
-        else:
-            cmd.append(str(self.file))
-            input_data = None
-        return run_cmd(cmd, to_dict=to_dict, input_data=input_data)
+        with self._configuration_file() as config:
+            cmd = [str(self.bin), "--config", str(config), "decrypt", *self.global_args]
+            if self.input_source == SopsyInputSource.STDIN:
+                cmd.extend(
+                    [
+                        "--filename-override",
+                        self.filename_override or f"dummy.{self.input_type}",
+                    ]
+                )
+                input_data = self.file
+                assert not isinstance(input_data, Path)  # noqa: S101
+            else:
+                cmd.append(str(self.file))
+                input_data = None
+            return run_cmd(cmd, to_dict=to_dict, input_data=input_data)
 
     def encrypt(self, *, to_dict: bool = True) -> str | bytes | dict[str, Any] | None:
         """Encrypt SOPS file.
@@ -189,15 +213,21 @@ class Sops:
         Returns:
             The output of the sops command.
         """
-        cmd = [str(self.bin), *self.config, "encrypt", *self.global_args]
-        if self.input_source == SopsyInputSource.STDIN:
-            cmd.extend(["--filename-override", f"dummy.{self.input_type}"])
-            input_data = self.file
-            assert not isinstance(input_data, Path)  # noqa: S101
-        else:
-            cmd.append(str(self.file))
-            input_data = None
-        return run_cmd(cmd, to_dict=to_dict, input_data=input_data)
+        with self._configuration_file() as config:
+            cmd = [str(self.bin), "--config", str(config), "encrypt", *self.global_args]
+            if self.input_source == SopsyInputSource.STDIN:
+                cmd.extend(
+                    [
+                        "--filename-override",
+                        self.filename_override or f"dummy.{self.input_type}",
+                    ]
+                )
+                input_data = self.file
+                assert not isinstance(input_data, Path)  # noqa: S101
+            else:
+                cmd.append(str(self.file))
+                input_data = None
+            return run_cmd(cmd, to_dict=to_dict, input_data=input_data)
 
     def get(self, key: str, *, default: Any = None) -> Any:  # noqa: ANN401
         """Get a specific key from a SOPS encrypted file.
@@ -234,5 +264,13 @@ class Sops:
         Returns:
             The output of the sops command.
         """
-        cmd = [str(self.bin), *self.config, "rotate", *self.global_args, str(self.file)]
-        return run_cmd(cmd, to_dict=to_dict)
+        with self._configuration_file() as config:
+            cmd = [
+                str(self.bin),
+                "--config",
+                str(config),
+                "rotate",
+                *self.global_args,
+                str(self.file),
+            ]
+            return run_cmd(cmd, to_dict=to_dict)
